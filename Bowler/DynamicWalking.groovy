@@ -15,6 +15,16 @@ import com.neuronrobotics.sdk.common.Log;
 import Jama.Matrix;
 import com.neuronrobotics.sdk.addons.kinematics.imu.*
 
+abstract class WalkingControllerDevice extends com.neuronrobotics.sdk.common.NonBowlerDevice implements IDriveEngine {
+	protected final Object lifecycleLock = new Object()
+	@Override boolean connectDeviceImp() { true }
+	@Override ArrayList<String> getNamespacesImp() { new ArrayList<String>() }
+	@Override void close() { disconnect() }
+	@Override void disconnect() {
+		synchronized(lifecycleLock) { super.disconnect() }
+	}
+}
+
 enum WalkingState {
     Rising,ToHome,ToNewTarget,Falling
 }
@@ -64,7 +74,50 @@ double stepOverHeight=10;
 	walkingTimeout]
 }
 Log.enableSystemPrint(true)
-return new com.neuronrobotics.sdk.addons.kinematics.IDriveEngine (){
+return new WalkingControllerDevice (){
+	boolean driving = false
+	IMUUpdateListener ownedImuListener
+	Object imuSession = new Object()
+
+	@Override void disconnectDeviceImp() {
+		Thread worker
+		synchronized(this) {
+			driving = false
+			imuSession = new Object()
+			worker = stepResetter
+			if(source != null && ownedImuListener != null) {
+				source.getImu().removehardwareListeners(ownedImuListener)
+				source.getImu().removevirtualListeners(ownedImuListener)
+			}
+		}
+		if(worker != null && worker != Thread.currentThread()) {
+			worker.interrupt()
+			boolean interrupted = false
+			while(worker.isAlive()) {
+				try { worker.join() } catch(InterruptedException ignored) { interrupted = true }
+			}
+			if(interrupted) Thread.currentThread().interrupt()
+		}
+		synchronized(this) {
+			stepResetter = null
+			ownedImuListener = null
+			source = null
+			legs.clear()
+			topologyLegs.clear()
+			cycleGroups.clear()
+			cycleStartPoint.clear()
+			previousGLobalState = null
+			target = null
+			cachedNewPose = null
+			cachedSeconds = 0
+			global = null
+			rot = null
+			newPose = new TransformNR()
+			numlegs = 0
+			threadDone = true
+		}
+	}
+
 	boolean resetting=false;
 	double stepOverHeight=(double)args.get(0);
 	long stepOverTime=(long)args.get(1);
@@ -85,7 +138,8 @@ return new com.neuronrobotics.sdk.addons.kinematics.IDriveEngine (){
 	long walkingTimeout =args.get(13)
 
 
-	ArrayList<DHParameterKinematics> legs;
+	ArrayList<DHParameterKinematics> legs = [];
+	ArrayList<DHParameterKinematics> topologyLegs = [];
 	HashMap<Integer,ArrayList<DHParameterKinematics> > cycleGroups=new HashMap<>();
 	HashMap<DHParameterKinematics,double[] > cycleStartPoint=new HashMap<>();
 	TransformNR previousGLobalState;
@@ -118,12 +172,13 @@ return new com.neuronrobotics.sdk.addons.kinematics.IDriveEngine (){
 	public void resetStepTimer(){
 		reset = System.currentTimeMillis();
 	}
-	def getUpLegs(){
+	synchronized def getUpLegs(){
+		selectActiveGroup(stepCycyleActiveIndex)
 		if(null!=cycleGroups.get(stepCycyleActiveIndex))
 			return cycleGroups.get(stepCycyleActiveIndex)
 		return []
 	}
-	def getDownLegs(){
+	synchronized def getDownLegs(){
 		def vals= legs.collect{
 				if(!getUpLegs().contains(it))
 					return it
@@ -131,8 +186,8 @@ return new com.neuronrobotics.sdk.addons.kinematics.IDriveEngine (){
 		vals.removeAll([null])
 		return vals
 	}
-	void updateDynamics(IMUUpdate update){
-		if(stepResetter==null||reset+walkingTimeout < System.currentTimeMillis())
+	synchronized void updateDynamics(IMUUpdate update){
+		if(!driving || stepResetter==null||reset+walkingTimeout < System.currentTimeMillis())
 			return
 
 		long incrementTime = (System.currentTimeMillis()-timeOfLastIMUPrint)
@@ -284,7 +339,9 @@ return new com.neuronrobotics.sdk.addons.kinematics.IDriveEngine (){
 
 		startAngle=sitAngle
 	}
-	private void walkLoop(){
+	private synchronized void walkLoop(){
+		if(!driving || !Thread.currentThread().is(stepResetter))
+			return
 		long incrementTime = (System.currentTimeMillis()-reset)
 				if(incrementTime>miliseconds){
 					timout = true
@@ -300,7 +357,6 @@ return new com.neuronrobotics.sdk.addons.kinematics.IDriveEngine (){
 		}
 		if(reset+walkingTimeout< System.currentTimeMillis()){
 			threadDone=true;
-			stepResetter=null;
 			//if(!source.getScriptingName().contains("Kat")){
 				println "FIRING reset from reset thread"
 				resetting=true;
@@ -341,7 +397,8 @@ return new com.neuronrobotics.sdk.addons.kinematics.IDriveEngine (){
 
 		}
 	}
-	public void walkingCycle(){
+	public synchronized void walkingCycle(){
+		buildCycleGroups()
 
 		//println "Cycle = "+miliseconds+" "+incrementTime
 
@@ -515,10 +572,7 @@ return new com.neuronrobotics.sdk.addons.kinematics.IDriveEngine (){
 				 		cycleStartPoint.put(it,it.getCurrentJointSpaceVector())
 				}
 				timeOfCycleStart=System.currentTimeMillis()
-				stepCycyleActiveIndex++
-				if(stepCycyleActiveIndex==numStepCycleGroups){
-					stepCycyleActiveIndex=0;
-				}
+				selectActiveGroup((stepCycyleActiveIndex + 1) % numStepCycleGroups)
 				long start = System.currentTimeMillis()
 
 				computeUpdatePose()
@@ -543,13 +597,12 @@ return new com.neuronrobotics.sdk.addons.kinematics.IDriveEngine (){
 			return
 
 		TransformNR n=cachedNewPose;
-		double sec=cachedSecond
+		double sec=cachedSeconds
 		cachedNewPose=null
 
 		//n=new TransformNR()
 		//stepCycleTime=Math.round(sec*1000)
-		numlegs = source.getLegs().size();
-		legs = source.getLegs();
+		buildCycleGroups();
 		global= source.getFiducialToGlobalTransform();
 		if(global==null){
 			global=new TransformNR()
@@ -581,7 +634,7 @@ return new com.neuronrobotics.sdk.addons.kinematics.IDriveEngine (){
 			stepCycleTime=Math.round(sec*percentOfPose*1000.0)
 			//println "\n\nTarget at down target displacement = "+BodyDisplacement+" Absolute Velocity "+speedCalc+"m/s and  Z degrees per second= "+rotCalc+" cycle time = "+stepCycleTime
 
-			double cycleMinimumDisplacement = minBodyDisplacementPerStep/(numStepCycleGroups-1)
+			double cycleMinimumDisplacement = minBodyDisplacementPerStep/Math.max(1, numStepCycleGroups-1)
 			while(!newPosePossible(	newPose) &&
 				percentOfPose>0.05 &&
 				stepCycleTime<stepOverTime){
@@ -735,55 +788,69 @@ return new com.neuronrobotics.sdk.addons.kinematics.IDriveEngine (){
 			BowlerStudio.printStackTrace(e)
 		}
 	}
-	private void buildCycleGroups(){
-		try{
-			for(int i=0;i<numStepCycleGroups;i++){
-				if(cycleGroups.get(i)==null){
-					def cycleSet = []
-					if(numStepCycleGroups==source.getLegs().size()){
-						cycleSet.add(source.getLegs().get(i))
-					}else if (numStepCycleGroups == 2) {
-						int amount = (int)(source.getLegs().size()/numStepCycleGroups)
-						if((amount%2)==0){
-							for(def leg:source.getLegs()){
-								TransformNR  legRoot= leg.getRobotToFiducialTransform()
-								if(legRoot.getX()>0&&legRoot.getY()>0 && i==0){
-									cycleSet.add(leg)
-								}else
-								if(legRoot.getX()<0&&legRoot.getY()<0 && i==0){
-									cycleSet.add(leg)
-								}else
-								if(legRoot.getX()>0&&legRoot.getY()<0 && i==1){
-									cycleSet.add(leg)
-								}else
-								if(legRoot.getX()<0&&legRoot.getY()>0 && i==1){
-									cycleSet.add(leg)
-								}
-							}
-						}else{
-							println "Alternating gait "
-							for(int j=0;j<source.getLegs().size();j++){
-								if(i==0){
-									if((j%2)==0){
-										cycleSet.add(source.getLegs().get(j))
-									}
-								}
-								if(i==1){
-									if((j%2)!=0){
-										cycleSet.add(source.getLegs().get(j))
-									}
-								}
-							}
-						}
-
-					}
-					//println "Adding "+cycleSet.size()+" to index "+i
-					cycleGroups.put(i, cycleSet)
-				}
+	private void selectActiveGroup(int start){
+		for(int offset=0;offset<numStepCycleGroups;offset++){
+			int index = (start + offset) % numStepCycleGroups
+			if(cycleGroups.get(index)){
+				stepCycyleActiveIndex=index
+				return
 			}
-		}catch(Exception e){
-			BowlerStudio.printStackTrace(e)
 		}
+		stepCycyleActiveIndex=0
+	}
+	private synchronized void buildCycleGroups(){
+		if(source==null)
+			return
+		if(numStepCycleGroups<1)
+			throw new IllegalArgumentException("At least one gait group is required")
+		def currentLegs = new ArrayList<DHParameterKinematics>(source.getLegs())
+		def groups = new HashMap<Integer,ArrayList<DHParameterKinematics>>()
+		for(int i=0;i<numStepCycleGroups;i++)
+			groups.put(i, new ArrayList<DHParameterKinematics>())
+		boolean diagonal = numStepCycleGroups==2 && currentLegs.size()!=2 &&
+			((int)(currentLegs.size()/2))%2==0
+		currentLegs.eachWithIndex { leg, index ->
+			int group = index % numStepCycleGroups
+			if(diagonal){
+				TransformNR root = leg.getRobotToFiducialTransform()
+				group = (root.getX()>=0)==(root.getY()>=0) ? 0 : 1
+			}
+			groups.get(group).add(leg)
+		}
+		boolean unchanged = topologyLegs.size()==currentLegs.size() &&
+			cycleGroups.size()==groups.size()
+		if(unchanged){
+			unchanged = currentLegs.indices.every { topologyLegs[it].is(currentLegs[it]) } &&
+				groups.every { index, members ->
+					def previous = cycleGroups.get(index)
+					previous!=null && previous.size()==members.size() &&
+						members.indices.every { previous[it].is(members[it]) }
+				}
+		}
+		if(unchanged)
+			return
+		def starts = new HashMap<DHParameterKinematics,double[]>()
+		currentLegs.each { starts.put(it, it.getCurrentJointSpaceVector()) }
+		legs=currentLegs
+		topologyLegs=new ArrayList<DHParameterKinematics>(currentLegs)
+		numlegs=currentLegs.size()
+		cycleGroups=groups
+		cycleStartPoint=starts
+		walkingState=WalkingState.Rising
+		timeOfCycleStart=System.currentTimeMillis()
+		selectActiveGroup(0)
+	}
+	private synchronized void initializeWalking(){
+		buildCycleGroups()
+		legs.each{
+			cycleStartPoint.put(it,calcForward(it,it.getCurrentPoseTarget()))
+		}
+		computeUpdatePose()
+		sit(0)
+		threadDone=false
+		walkingState=WalkingState.Rising
+		selectActiveGroup(0)
+		timeOfCycleStart=System.currentTimeMillis()
 	}
 	TransformNR scaleTransform(TransformNR incoming, double scale){
 		return new TransformNR(incoming.getX()*scale,
@@ -839,75 +906,55 @@ return new com.neuronrobotics.sdk.addons.kinematics.IDriveEngine (){
 
 	}
 	public void DriveArcLocal(MobileBase s, TransformNR n, double sec, boolean retry) {
-
-		try{
-
-			//println "Walk update "+n
-			if(s==null){
-				println "Null mobile base"
-				return
-			}
-			if(source!=s){
-				source=s;
-				source.getImu().clearhardwareListeners()
-				source.getImu().addhardwareListeners({update ->
-					try{
-						updateDynamics(update)
-					}catch(Exception e){
-						e.printStackTrace()
-					}
-				})
-				source.getImu().clearvirtualListeners()
-				source.getImu().addvirtualListeners({update ->
-					try{
-						updateDynamics(update)
-					}catch(Exception e){
-						e.printStackTrace()
-					}
-				})
-				buildCycleGroups();
-			}
-			cachedNewPose=n;
-			cachedSecond=sec;
-			resetStepTimer();
-
-			if(stepResetter==null){
-
-				stepResetter = new Thread(){
-					public void run(){
-						computeUpdatePose()
-						legs.each{
-					 		cycleStartPoint.put(it,it.getCurrentJointSpaceVector())
+		synchronized(lifecycleLock) {
+			if(s == null) throw new IllegalArgumentException("A mobile base is required")
+			if(source != null && !source.is(s)) disconnect()
+			synchronized(this) {
+				if(source == null) {
+					source = s
+					def session = imuSession
+					ownedImuListener = { update ->
+						synchronized(this) {
+							if(session.is(imuSession)) updateDynamics(update)
 						}
-						sit(0);
-						timeOfCycleStart= System.currentTimeMillis();
-						try{
-							threadDone=false;
-							walkingState= WalkingState.Rising
-							stepCycyleActiveIndex=0;
-							println "Starting step reset thread"
-							timeOfCycleStart=System.currentTimeMillis()
-							while(source.isAvailable() && stepResetter!=null){
-								Thread.sleep(1)// avoid thread lock
-								try{
-									walkLoop();
-								}catch(Exception e){
-									BowlerStudio.printStackTrace(e)
+					} as IMUUpdateListener
+					source.getImu().addhardwareListeners(ownedImuListener)
+					source.getImu().addvirtualListeners(ownedImuListener)
+				}
+				driving = true
+				buildCycleGroups()
+				cachedNewPose = n
+				cachedSeconds = sec
+				resetStepTimer()
+				if(!isAvailable())
+					com.neuronrobotics.sdk.common.DeviceManager.addConnection(this, "walking-controller-" + s.getScriptingName())
+				if(stepResetter == null) {
+					Thread worker
+					worker = new Thread({
+						try {
+							synchronized(this) {
+								if(!driving || !worker.is(stepResetter)) return
+								initializeWalking()
+							}
+							while(true) {
+								Thread.sleep(1)
+								synchronized(this) {
+									if(!driving || threadDone || !worker.is(stepResetter) || !source.isAvailable()) return
+									walkLoop()
 								}
 							}
-							println "Finished step reset thread"
-						}catch(Exception e){
-							BowlerStudio.printStackTrace(e)
+						} catch(InterruptedException stopped) {
+							Thread.currentThread().interrupt()
+						} finally {
+							synchronized(this) {
+								if(worker.is(stepResetter)) stepResetter = null
+							}
 						}
-					}
-
-
-				};
-				stepResetter.start();
+					} as Runnable, "Walking controller " + s.getScriptingName())
+					stepResetter = worker
+					worker.start()
+				}
 			}
-
-		}catch(Exception e){
-			BowlerStudio.printStackTrace(e)
 		}
 	}
 
