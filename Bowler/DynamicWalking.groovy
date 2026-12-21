@@ -122,6 +122,8 @@ return new WalkingControllerDevice (){
 	double stepOverHeight=(double)args.get(0);
 	long stepOverTime=(long)args.get(1);
 	private Double zLock=(Double)args.get(2);
+	// Optional per-leg ground heights use the same global frame as calcHome;
+	private Closure groundHeight = args.size()>14 ? (Closure)args.get(14) : { DHParameterKinematics leg -> zLock }
 	Closure calcHome =(Closure)args.get(3);
 	boolean usePhysics=(args.size()>4?((boolean)args.get(4)):false);
 	long stepCycleTime=args.get(5)
@@ -451,7 +453,7 @@ return new WalkingControllerDevice (){
 				gaitIntermediatePercentage=1
 			//gaitIntermediatePercentage=1
 			tf = compute(leg,gaitIntermediatePercentage,myPose)
-			tf.setZ(zLock+(stepOverHeight*gaitIntermediatePercentage));
+			tf.setZ(groundHeight(leg)+(stepOverHeight*gaitIntermediatePercentage));
 			if(leg.getScriptingName().equals("BackRight")){
 				//println tf
 			}
@@ -460,7 +462,7 @@ return new WalkingControllerDevice (){
 				//println "\n\n\nto Home "
 				getUpLegs().each{
 					tf = compute(it,gaitIntermediatePercentage,myPose)
-					tf.setZ(zLock+(stepOverHeight*gaitIntermediatePercentage));
+					tf.setZ(groundHeight(it)+(stepOverHeight*gaitIntermediatePercentage));
 					if(it.getScriptingName().equals("BackRight")){
 						//println tf
 					}
@@ -488,13 +490,13 @@ return new WalkingControllerDevice (){
 			//}
 
 			tf=dyHome
-			tf.setZ(zLock+(stepOverHeight));
+			tf.setZ(groundHeight(leg)+(stepOverHeight));
 			if(gaitPercentage>0.5) {
 				//println "To new target " +gaitIntermediatePercentage
 				walkingState= WalkingState.ToNewTarget
 				getUpLegs().each{
 					tf=dynamicHome( it)
-					tf.setZ(zLock+(stepOverHeight));
+					tf.setZ(groundHeight(it)+(stepOverHeight));
 					if(it.getScriptingName().equals("BackRight")){
 						//println tf
 					}
@@ -518,13 +520,13 @@ return new WalkingControllerDevice (){
 			double localPercent = gaitIntermediatePercentage*((double)numStepCycleGroups)
 			//localPercent=((double)numStepCycleGroups-1)
 			tf = compute(leg,localPercent,NewTmpPose)
-			tf.setZ(zLock+(stepOverHeight));
+			tf.setZ(groundHeight(leg)+(stepOverHeight));
 			if(gaitPercentage>0.75) {
 				walkingState= WalkingState.Falling
 				//println "Falling " +gaitIntermediatePercentage
 				getUpLegs().each{
 					tf = compute(it,localPercent,NewTmpPose)
-					tf.setZ(zLock+(stepOverHeight));
+					tf.setZ(groundHeight(it)+(stepOverHeight));
 					try{
 						if(it.getScriptingName().equals("BackRight")){
 						//println tf
@@ -547,7 +549,7 @@ return new WalkingControllerDevice (){
 			if(gaitIntermediatePercentage>1)
 				gaitIntermediatePercentage=1
 			tf = compute(leg,gaitIntermediatePercentage,myPose)
-			tf.setZ(zLock+stepOverHeight-(stepOverHeight*gaitIntermediatePercentage));
+			tf.setZ(groundHeight(leg)+stepOverHeight-(stepOverHeight*gaitIntermediatePercentage));
 			//tf.setZ(zLock+stepOverHeight);
 			if(gaitPercentage>=1) {
 				//tf = dynamicHome( leg)
@@ -555,7 +557,7 @@ return new WalkingControllerDevice (){
 				//println "Rising Walk cycle loop time "+(System.currentTimeMillis()-timeOfCycleStart) +" "
 				getUpLegs().each{
 					tf = compute(it,gaitIntermediatePercentage,myPose)
-					tf.setZ(zLock+stepOverHeight-(stepOverHeight*gaitIntermediatePercentage));
+					tf.setZ(groundHeight(it)+stepOverHeight-(stepOverHeight*gaitIntermediatePercentage));
 					if(it.getScriptingName().equals("BackRight")){
 						//println tf
 					}
@@ -696,7 +698,7 @@ return new WalkingControllerDevice (){
 		//println "Feet increments x = "+xinc+" y = "+yinc
 		footStarting.translateX(vals[0]*percentage);
 		footStarting.translateY(vals[1]*percentage);
-		footStarting.setZ(zLock);
+		footStarting.setZ(groundHeight(leg));
 		return footStarting
 	}
 	private boolean newPosePossible(def newPose){
@@ -709,13 +711,13 @@ return new WalkingControllerDevice (){
 			def pose =compute(leg,maxDownPercent,newPose)
 			if(! leg.checkTaskSpaceTransform(pose))
 				ok= false//one of the legs cant reach this pose
-			pose.setZ(zLock+(stepOverHeight));
+			pose.setZ(groundHeight(leg)+(stepOverHeight));
 			if(! leg.checkTaskSpaceTransform(pose))
 				ok= false//one of the legs cant reach this step over pose
 			pose =compute(leg,maxDownPercent,newPose.inverse())
 			if(! leg.checkTaskSpaceTransform(pose))
 				ok= false//one of the legs cant reach this pose
-			pose.setZ(zLock+(stepOverHeight));
+			pose.setZ(groundHeight(leg)+(stepOverHeight));
 			if(! leg.checkTaskSpaceTransform(pose))
 				ok= false//one of the legs cant reach this step over pose
 			cycleStartPoint.put(leg, linkLocationOld)
@@ -741,7 +743,7 @@ return new WalkingControllerDevice (){
 	}
 	boolean check(DHParameterKinematics leg,TransformNR newPose){
 		TransformNR stepup = newPose.copy();
-		stepup.setZ(stepOverHeight + zLock );
+		stepup.setZ(stepOverHeight + groundHeight(leg) );
 		if(!leg.checkTaskSpaceTransform(newPose)){
 			return false
 		}
@@ -758,9 +760,9 @@ return new WalkingControllerDevice (){
 		try{
 			def home = dynamicHome(leg)
 			TransformNR up = home.copy()
-			up.setZ(stepOverHeight + zLock )
+			up.setZ(stepOverHeight + groundHeight(leg) )
 			TransformNR down = home.copy()
-			down.setZ( zLock )
+			down.setZ( groundHeight(leg) )
 			try {
 				// lift leg above home
 				//println "lift leg  "+up
