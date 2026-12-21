@@ -811,11 +811,24 @@ return new WalkingControllerDevice (){
 			groups.put(i, new ArrayList<DHParameterKinematics>())
 		boolean diagonal = numStepCycleGroups==2 && currentLegs.size()!=2 &&
 			((int)(currentLegs.size()/2))%2==0
+		double centerX = 0, centerY = 0
+		if(diagonal){
+			def limbs = source.getAllDHChains()
+			for(DHParameterKinematics limb : limbs){
+				TransformNR root = limb.getRobotToFiducialTransform()
+				centerX += root.getX()
+				centerY += root.getY()
+			}
+			if(!limbs.isEmpty()){
+				centerX /= limbs.size()
+				centerY /= limbs.size()
+			}
+		}
 		currentLegs.eachWithIndex { leg, index ->
 			int group = index % numStepCycleGroups
 			if(diagonal){
 				TransformNR root = leg.getRobotToFiducialTransform()
-				group = (root.getX()>=0)==(root.getY()>=0) ? 0 : 1
+				group = (root.getX()>=centerX)==(root.getY()>=centerY) ? 0 : 1
 			}
 			groups.get(group).add(leg)
 		}
