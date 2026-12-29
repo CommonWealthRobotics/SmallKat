@@ -800,6 +800,9 @@ return new WalkingControllerDevice (){
 		}
 		stepCycyleActiveIndex=0
 	}
+	private TransformNR limbMountInFiducial(DHParameterKinematics limb){
+		return source.getRobotToFiducialTransform().times(limb.getRobotToFiducialTransform())
+	}
 	private synchronized void buildCycleGroups(){
 		if(source==null)
 			return
@@ -815,7 +818,7 @@ return new WalkingControllerDevice (){
 		if(diagonal){
 			def limbs = source.getAllDHChains()
 			for(DHParameterKinematics limb : limbs){
-				TransformNR root = limb.getRobotToFiducialTransform()
+				TransformNR root = limbMountInFiducial(limb)
 				centerX += root.getX()
 				centerY += root.getY()
 			}
@@ -827,7 +830,7 @@ return new WalkingControllerDevice (){
 		currentLegs.eachWithIndex { leg, index ->
 			int group = index % numStepCycleGroups
 			if(diagonal){
-				TransformNR root = leg.getRobotToFiducialTransform()
+				TransformNR root = limbMountInFiducial(leg)
 				group = (root.getX()>=centerX)==(root.getY()>=centerY) ? 0 : 1
 			}
 			groups.get(group).add(leg)
@@ -895,7 +898,7 @@ return new WalkingControllerDevice (){
 		TransformNR armOffset = leg.forwardKinematics(joints)
 		TransformNR footStarting = leg.forwardOffset(armOffset);//leg.getCurrentTaskSpaceTransform();
 		def myglobal=global.times(bodyMotion);// new global pose
-		Matrix btt =  leg.getRobotToFiducialTransform().getMatrixTransform();
+		Matrix btt = limbMountInFiducial(leg).getMatrixTransform();
 		Matrix ftb = myglobal.getMatrixTransform();// our new target
 		Matrix current = armOffset.getMatrixTransform();
 		Matrix mForward = ftb.times(btt).times(current);
